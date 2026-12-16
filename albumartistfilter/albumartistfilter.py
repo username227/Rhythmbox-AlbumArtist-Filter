@@ -1,4 +1,4 @@
-"""Album Artist Filter 1.1.1: Music and playlist browsers.
+"""Album Artist Filter 1.1.2-test1: Music and playlist browsers.
 
 The Music browser retains the stable 1.0.0 implementation, including its
 playback-safe song-list model updates. Static and automatic playlist browsers
@@ -18,6 +18,36 @@ ARTIST = RB.RhythmDBPropType.ARTIST
 ALBUM = RB.RhythmDBPropType.ALBUM
 UNKNOWN_ALBUM = "(Unknown Album)"
 UNKNOWN = '(Unknown Album Artist)'
+
+
+class _IndexedRows:
+    """Main-loop-safe cursor: keep row numbers, never a GtkTreeIter.
+
+    RhythmDBQueryModel may remove rows between idle callbacks. A PyGObject
+    tree-model iterator can then reference a freed GSequence node; even
+    catching Python exceptions cannot recover from that C-level segfault.
+    Resolve a fresh iterator at each index and discard the entire partial
+    scan if its source, structural revision or row count has changed.
+    """
+
+    def __init__(self, model, revision):
+        self.model = model
+        self.revision = revision
+        self.count = model.iter_n_children(None)
+        self.index = 0
+
+    def valid(self, model, revision):
+        return (self.model is model and self.revision == revision and
+                model.iter_n_children(None) == self.count)
+
+    def __next__(self):
+        if self.index >= self.count:
+            raise StopIteration
+        path = Gtk.TreePath.new_from_indices([self.index])
+        iterator = self.model.get_iter(path)
+        entry = self.model.get_value(iterator, 0)
+        self.index += 1
+        return (entry,)
 
 
 class _MusicBrowser:
@@ -48,6 +78,8 @@ class _MusicBrowser:
         self._album_prop_handler = None
         self._base_model = None
         self._base_handlers = []
+        self._base_revision = 0
+        self._native_revision = 0
         self._albums_all = {}
         self._artist_albums = {}
         self._updating = False
@@ -281,6 +313,7 @@ class _MusicBrowser:
         # same album tags and counts; don't mistake them for metadata-only
         # row-changed signals.
         if _args and _args[-1] != 'row-changed':
+            self._base_revision += 1
             self._force_song_model_refresh = True
         self._schedule_refresh()
 
@@ -288,9 +321,10 @@ class _MusicBrowser:
         if model is self._base_model:
             return
         self._detach_base_model()
+        self._base_revision += 1
         self._base_model = model
         if model is not None:
-            for signal in ('row-inserted', 'row-deleted', 'row-changed'):
+            for signal in ('row-inserted', 'row-deleted', 'rows-reordered', 'row-changed'):
                 self._base_handlers.append(
                     model.connect(signal, self._on_base_rows_changed, signal))
 
@@ -306,6 +340,7 @@ class _MusicBrowser:
 
     def _on_native_rows_changed(self, *_args):
         if _args and _args[-1] != 'row-changed':
+            self._native_revision += 1
             self._force_song_model_refresh = True
         self._schedule_refresh()
 
@@ -313,10 +348,11 @@ class _MusicBrowser:
         if model is self._model:
             return
         self._detach_model()
+        self._native_revision += 1
         self._model = model
         self._force_song_model_refresh = True
         if model is not None:
-            for signal in ('row-inserted', 'row-deleted', 'row-changed'):
+            for signal in ('row-inserted', 'row-deleted', 'rows-reordered', 'row-changed'):
                 self._model_handlers.append(
                     model.connect(signal, self._on_native_rows_changed, signal))
 
@@ -358,7 +394,7 @@ class _MusicBrowser:
         if not self._active or self._base_model is None:
             return GLib.SOURCE_REMOVE
         try:
-            self._iterator = iter(self._base_model)
+            self._iterator = _IndexedRows(self._base_model, self._base_revision)
             self._read_idle = GLib.idle_add(self._read_chunk, generation)
         except Exception:
             LOG.exception('Album Artist Filter: refresh failed')
@@ -368,6 +404,11 @@ class _MusicBrowser:
         if not self._active or generation != self._generation:
             return GLib.SOURCE_REMOVE
         try:
+            if not self._iterator.valid(self._base_model, self._base_revision):
+                self._iterator = None
+                self._force_song_model_refresh = True
+                self._schedule_refresh()
+                return GLib.SOURCE_REMOVE
             for _ in range(400):
                 try:
                     row = next(self._iterator)
@@ -532,7 +573,7 @@ class _MusicBrowser:
         generation = self._filter_generation
         try:
             matching = RB.RhythmDBQueryModel.new_empty(self._db)
-            it = iter(self._model)
+            it = _IndexedRows(self._model, self._native_revision)
             self._filter_idle = GLib.idle_add(
                 self._filter_chunk, generation, matching, it,
                 self._selected, frozenset(self._selected_albums))
@@ -545,6 +586,11 @@ class _MusicBrowser:
         if not self._active or generation != self._filter_generation:
             return GLib.SOURCE_REMOVE
         try:
+            if not entries.valid(self._model, self._native_revision):
+                self._filter_idle = None
+                self._force_song_model_refresh = True
+                self._schedule_refresh()
+                return GLib.SOURCE_REMOVE
             for _ in range(300):
                 try:
                     row = next(entries)
@@ -571,13 +617,43 @@ class _MusicBrowser:
             # Keep the visible songs *and* the source playback model aligned.
             # Native RBBrowserSource ordinarily does exactly these two things
             # when its output-model changes.
-            self._entry_view.set_model(model)
-            self._source.props.query_model = model
-            self._source.notify_filter_changed()
+            replaced = self._entry_view.props.model is not model
+            if replaced:
+                self._entry_view.set_model(model)
+            if self._source.props.query_model is not model:
+                self._source.props.query_model = model
+                self._source.notify_filter_changed()
             if model is self._model:
                 self._filtered = None
+            # RBEntryView.set_model explicitly clears the selected rows.
+            # In particular, group shuffle can select its playing Music row
+            # before an asynchronous Artist/Album filter finishes rebuilding.
+            # Restore that highlight only if the playing track is really in
+            # the visible Music results; never clear filters or change playback.
+            if replaced:
+                self._restore_playing_highlight()
         except Exception:
             LOG.exception('Album Artist Filter: could not update song list')
+
+    def _restore_playing_highlight(self):
+        try:
+            shell = self.object
+            if shell.props.selected_page != self._source:
+                return
+            player = shell.props.shell_player
+            playing_source = player.get_playing_source()
+            if playing_source != self._source:
+                if playing_source is None:
+                    return
+                if GObject.type_name(playing_source.__gtype__) not in (
+                        'RbAlbumQueueSourceV2', 'RbFolderQueueSourceV2'):
+                    return
+            entry = player.get_playing_entry()
+            if entry is not None and self._entry_view.get_entry_contained(entry):
+                self._entry_view.select_entry(entry)
+                self._entry_view.scroll_to_entry(entry)
+        except Exception:
+            LOG.exception('Album Artist Filter: unable to restore playing row highlight')
 
     def do_deactivate(self):
         self._active = False
@@ -718,6 +794,8 @@ class _PlaylistBrowser:
         self.handlers = []
         self.model_handlers = []
         self.base_handlers = []
+        self.base_revision = 0
+        self.native_revision = 0
         self.refresh_id = None
         self.read_id = None
         self.filter_id = None
@@ -862,10 +940,11 @@ class _PlaylistBrowser:
             try: object_.disconnect(handler)
             except (TypeError, RuntimeError): pass
         self.model_handlers.clear()
+        self.native_revision += 1
         self.native_output = model
         self.force_song_refresh = True
         if model is not None:
-            for signal in ('row-inserted', 'row-deleted', 'row-changed'):
+            for signal in ('row-inserted', 'row-deleted', 'rows-reordered', 'row-changed'):
                 h = model.connect(signal, self._on_native_row, signal)
                 self.model_handlers.append((model, h))
 
@@ -876,19 +955,22 @@ class _PlaylistBrowser:
             try: object_.disconnect(handler)
             except (TypeError, RuntimeError): pass
         self.base_handlers.clear()
+        self.base_revision += 1
         self.base_model = model
         if model is not None:
-            for signal in ('row-inserted', 'row-deleted', 'row-changed'):
+            for signal in ('row-inserted', 'row-deleted', 'rows-reordered', 'row-changed'):
                 h = model.connect(signal, self._on_base_row, signal)
                 self.base_handlers.append((model, h))
 
     def _on_native_row(self, *_args):
         if _args and _args[-1] != 'row-changed':
+            self.native_revision += 1
             self.force_song_refresh = True
         self._schedule_refresh()
 
     def _on_base_row(self, *_args):
         if _args and _args[-1] != 'row-changed':
+            self.base_revision += 1
             self.force_song_refresh = True
         self._schedule_refresh()
 
@@ -910,7 +992,7 @@ class _PlaylistBrowser:
         if self.base_model is None:
             return GLib.SOURCE_REMOVE
         try:
-            self._reader = iter(self.base_model)
+            self._reader = _IndexedRows(self.base_model, self.base_revision)
             self.read_id = GLib.idle_add(self._read_chunk, generation)
         except Exception:
             LOG.exception('Cannot iterate playlist browser base model')
@@ -920,6 +1002,11 @@ class _PlaylistBrowser:
         if not self.active or generation != self.read_generation:
             return GLib.SOURCE_REMOVE
         try:
+            if not self._reader.valid(self.base_model, self.base_revision):
+                self._reader = None
+                self.force_song_refresh = True
+                self._schedule_refresh()
+                return GLib.SOURCE_REMOVE
             for _ in range(400):
                 try:
                     row = next(self._reader)
@@ -1053,7 +1140,7 @@ class _PlaylistBrowser:
         generation = self.filter_generation
         try:
             output = RB.RhythmDBQueryModel.new_empty(self.db)
-            iterator = iter(self.native_output)
+            iterator = _IndexedRows(self.native_output, self.native_revision)
             self.filter_id = GLib.idle_add(self._filter_chunk, generation, output,
                 iterator, self.current_artist, frozenset(self.current_albums))
         except Exception:
@@ -1064,6 +1151,11 @@ class _PlaylistBrowser:
         if not self.active or generation != self.filter_generation:
             return GLib.SOURCE_REMOVE
         try:
+            if not iterator.valid(self.native_output, self.native_revision):
+                self.filter_id = None
+                self.force_song_refresh = True
+                self._schedule_refresh()
+                return GLib.SOURCE_REMOVE
             for _ in range(300):
                 try:
                     row = next(iterator)
